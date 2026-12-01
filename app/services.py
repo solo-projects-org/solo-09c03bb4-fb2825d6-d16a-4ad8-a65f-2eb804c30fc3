@@ -15,18 +15,25 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 import uuid
 from typing import Any
 
 from . import db, domain
 from .errors import (
     AppError,
+    BackfillReplayError,
     BatchStateConflictError,
     NotFoundError,
     ReadingConflictError,
     ValidationDomainError,
 )
-from .schemas import CorrectionBatchIn, ReportBatchIn, StationIn
+from .schemas import (
+    BackfillBatchIn,
+    CorrectionBatchIn,
+    ReportBatchIn,
+    StationIn,
+)
 
 log = logging.getLogger("wind.services")
 
@@ -35,6 +42,51 @@ def _now() -> int:
     import time
 
     return int(time.time())
+
+
+def _persist_new_reading(
+    conn: sqlite3.Connection,
+    station_id: str,
+    ts_utc: int,
+    direction: int,
+    now: int,
+) -> None:
+    """在调用方事务内插入一条新原始读数，并按当前生效偏角增量更新月箱聚合。
+
+    报送与补档共用，保证两条写入路径的分箱/聚合口径完全一致。
+    调用方负责事务边界（BEGIN/COMMIT/ROLLBACK）与写锁。
+    """
+    # 报送即建档（空名称），保证测点主数据与原始记录外键完整。
+    conn.execute(
+        "INSERT OR IGNORE INTO stations (id, name, location, created_at) VALUES (?, '', '', ?)",
+        (station_id, now),
+    )
+    conn.execute(
+        """
+        INSERT INTO readings (station_id, ts_utc, direction, received_at)
+        VALUES (?, ?, ?, ?)
+        """,
+        (station_id, ts_utc, direction, now),
+    )
+
+    hour_ts = domain.hour_start(ts_utc)
+    off_row = conn.execute(
+        "SELECT offset_deg FROM offsets WHERE station_id = ? AND hour_ts = ?",
+        (station_id, hour_ts),
+    ).fetchone()
+    offset_deg = off_row["offset_deg"] if off_row is not None else 0
+    bin_index = domain.wind_bin_index(direction + offset_deg)
+    month = domain.month_key_from_ts(ts_utc)
+    conn.execute(
+        """
+        INSERT INTO month_bins (station_id, month, bin_index, count, updated_at)
+        VALUES (?, ?, ?, 1, ?)
+        ON CONFLICT(station_id, month, bin_index) DO UPDATE SET
+            count = count + 1,
+            updated_at = excluded.updated_at
+        """,
+        (station_id, month, bin_index, now),
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -164,37 +216,7 @@ def submit_report(batch: ReportBatchIn) -> dict[str, Any]:
                     duplicates += 1
                     continue
 
-                # 报送即建档（空名称），保证测点主数据与原始记录外键完整。
-                conn.execute(
-                    "INSERT OR IGNORE INTO stations (id, name, location, created_at) VALUES (?, '', '', ?)",
-                    (station_id, _now()),
-                )
-                conn.execute(
-                    """
-                    INSERT INTO readings (station_id, ts_utc, direction, received_at)
-                    VALUES (?, ?, ?, ?)
-                    """,
-                    (station_id, ts_utc, direction, _now()),
-                )
-
-                hour_ts = domain.hour_start(ts_utc)
-                off_row = conn.execute(
-                    "SELECT offset_deg FROM offsets WHERE station_id = ? AND hour_ts = ?",
-                    (station_id, hour_ts),
-                ).fetchone()
-                offset_deg = off_row["offset_deg"] if off_row is not None else 0
-                bin_index = domain.wind_bin_index(direction + offset_deg)
-                month = domain.month_key_from_ts(ts_utc)
-                conn.execute(
-                    """
-                    INSERT INTO month_bins (station_id, month, bin_index, count, updated_at)
-                    VALUES (?, ?, ?, 1, ?)
-                    ON CONFLICT(station_id, month, bin_index) DO UPDATE SET
-                        count = count + 1,
-                        updated_at = excluded.updated_at
-                    """,
-                    (station_id, month, bin_index, _now()),
-                )
+                _persist_new_reading(conn, station_id, ts_utc, direction, _now())
                 inserted += 1
 
             conn.commit()
@@ -215,6 +237,262 @@ def submit_report(batch: ReportBatchIn) -> dict[str, Any]:
         "duplicates": duplicates,
         "rejected": 0,
         "message": "新读数已受理并计入月箱聚合；同值重报已去重",
+    }
+
+
+# --------------------------------------------------------------------------- #
+# 补档（数据员）：单测点批次 + 重放识别
+# --------------------------------------------------------------------------- #
+
+def _prepare_backfill(data: BackfillBatchIn) -> dict[str, Any]:
+    """补档批次的纯内存规整与业务闸门（不碰数据库、不加锁）。
+
+    - 每批限一个测点：顶层 station_id 与条目携带的 station_id 必须一致；
+      顶层缺省时允许所有条目携带同一个 station_id（与 /api/reports 同形）；
+    - 沿用同秒同值去重、同秒异值整批退回（批内部分）；
+    - 批内去重后须有 8~200 条读数、至少 3 种原始风向。
+
+    返回按 UTC 秒升序的唯一读数序列等信息。
+    """
+    station_id = data.station_id
+    resolved: list[tuple[int, int]] = []
+    for item in data.readings or []:
+        if item.station_id is not None:
+            if station_id is None:
+                station_id = item.station_id
+            elif item.station_id != station_id:
+                raise ValidationDomainError(
+                    "补档批次每批限一个测点：条目携带的测点与批次顶层测点不一致",
+                    details={
+                        "batch_station_id": data.station_id,
+                        "item_station_id": item.station_id,
+                    },
+                )
+        resolved.append((item.ts_utc, item.direction))
+
+    if not station_id:
+        raise ValidationDomainError(
+            "补档批次必须指定唯一测点：请在批次顶层提供 station_id，"
+            "或让每条读数携带相同的 station_id",
+            details={"reason": "missing_station_id"},
+        )
+
+    # 批内同秒去重 / 冲突检测（保留首次出现的风向；同秒异值直接整批退回）。
+    direction_at_ts: dict[int, int] = {}
+    first_seen_order: list[int] = []
+    within_batch_duplicates = 0
+    for ts_utc, direction in resolved:
+        if ts_utc in direction_at_ts:
+            if direction_at_ts[ts_utc] != direction:
+                raise ReadingConflictError(
+                    "补档批次内同一测点同一 UTC 秒出现不同风向，整批退回",
+                    details={
+                        "station_id": station_id,
+                        "ts_utc": ts_utc,
+                        "existing_direction": direction_at_ts[ts_utc],
+                        "incoming_direction": direction,
+                        "source": "within_batch",
+                    },
+                )
+            within_batch_duplicates += 1
+            continue
+        direction_at_ts[ts_utc] = direction
+        first_seen_order.append(ts_utc)
+
+    unique_sorted = [(ts_utc, direction_at_ts[ts_utc]) for ts_utc in sorted(first_seen_order)]
+    deduped_count = len(unique_sorted)
+    distinct_directions = len({direction for _ts, direction in unique_sorted})
+
+    if not (domain.BACKFILL_MIN_READINGS <= deduped_count <= domain.BACKFILL_MAX_READINGS):
+        raise ValidationDomainError(
+            f"补档批次批内去重后须有 {domain.BACKFILL_MIN_READINGS}~"
+            f"{domain.BACKFILL_MAX_READINGS} 条读数，当前为 {deduped_count} 条",
+            details={
+                "reason": "backfill_size_out_of_range",
+                "deduped_count": deduped_count,
+                "min_readings": domain.BACKFILL_MIN_READINGS,
+                "max_readings": domain.BACKFILL_MAX_READINGS,
+                "raw_item_count": len(resolved),
+            },
+        )
+    if distinct_directions < domain.BACKFILL_MIN_DISTINCT_DIRECTIONS:
+        raise ValidationDomainError(
+            f"补档批次去重后至少需要 {domain.BACKFILL_MIN_DISTINCT_DIRECTIONS} 种原始风向，"
+            f"当前仅有 {distinct_directions} 种",
+            details={
+                "reason": "backfill_too_few_directions",
+                "distinct_directions": distinct_directions,
+                "min_distinct_directions": domain.BACKFILL_MIN_DISTINCT_DIRECTIONS,
+            },
+        )
+
+    return {
+        "station_id": station_id,
+        "unique_sorted": unique_sorted,
+        "raw_item_count": len(resolved),
+        "within_batch_duplicates": within_batch_duplicates,
+        "deduped_count": deduped_count,
+        "distinct_directions": distinct_directions,
+    }
+
+
+def submit_backfill(data: BackfillBatchIn) -> dict[str, Any]:
+    """受理一个数据员补档批次。
+
+    处置顺序（全部在单个 ``BEGIN IMMEDIATE`` 事务 + 进程写锁内完成）：
+    1. 规整/闸门（``_prepare_backfill``，锁外纯内存）：单测点、批内去重、
+       8~200 条、≥3 种风向；
+    2. 沿用同秒规则核对库内已受理记录：同秒同值计重复跳过，同秒异值抛
+       ``reading_conflict`` 整批回滚；
+    3. 有新读数时，把本批（去重后按 UTC 秒排序）与该测点“本批首秒前 24 小时内”
+       的已受理记录（同样按 UTC 秒排序）做风向顺序 + 相邻秒差整段比对；
+       命中历史片段则抛 ``BackfillReplayError``（409），指出片段首末秒并回滚；
+    4. 无命中则在同一事务内插入全部新读数并增量更新月箱聚合，一起提交。
+
+    普通报送走同一把写锁与同一事务模式，临界区只有本地 SQLite 操作，
+    不会被重放扫描之外的外部调用阻塞；本批的判定以处置事务内已受理的数据为准。
+    任何退回或写入异常都 ROLLBACK：本批不留下任何新读数或计数。
+    """
+    prepared = _prepare_backfill(data)
+    station_id = prepared["station_id"]
+    batch_sorted: list[tuple[int, int]] = prepared["unique_sorted"]
+    first_ts = batch_sorted[0][0]
+    last_ts = batch_sorted[-1][0]
+    window_start = first_ts - domain.REPLAY_WINDOW_SECONDS
+    window_end = first_ts
+
+    inserted = 0
+    history_duplicates = 0
+    replay_info: dict[str, Any] = {
+        "performed": False,
+        "window_seconds": domain.REPLAY_WINDOW_SECONDS,
+        "window_start_ts": window_start,
+        "window_end_ts": window_end,
+        "history_scanned": 0,
+        "matched": False,
+    }
+
+    with db.write_lock:
+        conn = db.connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+
+            # 2) 与库内已受理记录沿用同秒同值去重 / 异值整批退回规则。
+            new_entries: list[tuple[int, int]] = []
+            for ts_utc, direction in batch_sorted:
+                existing = conn.execute(
+                    "SELECT direction FROM readings WHERE station_id = ? AND ts_utc = ?",
+                    (station_id, ts_utc),
+                ).fetchone()
+                if existing is not None:
+                    if existing["direction"] != direction:
+                        raise ReadingConflictError(
+                            "补档批次与已受理记录同点同秒但风向不同，整批退回",
+                            details={
+                                "station_id": station_id,
+                                "ts_utc": ts_utc,
+                                "existing_direction": existing["direction"],
+                                "incoming_direction": direction,
+                                "source": "history",
+                                "batch_kind": "backfill",
+                            },
+                        )
+                    history_duplicates += 1
+                    continue
+                new_entries.append((ts_utc, direction))
+
+            # 3) 有新读数才做重放识别；全部为同值重复时无需比对（幂等补报）。
+            if new_entries:
+                hist_rows = conn.execute(
+                    """
+                    SELECT ts_utc, direction FROM readings
+                    WHERE station_id = ? AND ts_utc >= ? AND ts_utc < ?
+                    ORDER BY ts_utc ASC
+                    """,
+                    (station_id, window_start, window_end),
+                ).fetchall()
+                history_sorted = [(int(r["ts_utc"]), int(r["direction"])) for r in hist_rows]
+                replay_info["performed"] = True
+                replay_info["history_scanned"] = len(history_sorted)
+
+                segment = domain.find_replay_segment(batch_sorted, history_sorted)
+                if segment is not None:
+                    replay_info["matched"] = True
+                    log.warning(
+                        "backfill replay rejected: station=%s batch=[%s,%s] n=%d "
+                        "history_segment=[%s,%s]",
+                        station_id, first_ts, last_ts, len(batch_sorted),
+                        segment["first_ts"], segment["last_ts"],
+                    )
+                    raise BackfillReplayError(
+                        "补档批次的原始风向顺序与相邻秒差，和该测点本批首秒前 24 小时内"
+                        "一段已受理相邻读数完全相同，疑似断电重启后缓存旧读数换时刻重报，"
+                        "整批退回",
+                        details={
+                            "station_id": station_id,
+                            "batch_first_ts": first_ts,
+                            "batch_last_ts": last_ts,
+                            "batch_reading_count": len(batch_sorted),
+                            "distinct_directions": prepared["distinct_directions"],
+                            "window_seconds": domain.REPLAY_WINDOW_SECONDS,
+                            "window_start_ts": window_start,
+                            "window_end_ts": window_end,
+                            "history_scanned": len(history_sorted),
+                            # 命中历史片段的首末秒（主字段 + 常见键名别名，便于核对）。
+                            "history_first_ts": segment["first_ts"],
+                            "history_last_ts": segment["last_ts"],
+                            "segment_first_ts": segment["first_ts"],
+                            "segment_last_ts": segment["last_ts"],
+                            "first_ts": segment["first_ts"],
+                            "last_ts": segment["last_ts"],
+                            "matched_history_segment": {
+                                "first_ts": segment["first_ts"],
+                                "last_ts": segment["last_ts"],
+                                "reading_count": segment["reading_count"],
+                            },
+                        },
+                    )
+
+            # 4) 写入新读数 + 月分布增量（与报送同一辅助函数、同一事务）。
+            now = _now()
+            for ts_utc, direction in new_entries:
+                _persist_new_reading(conn, station_id, ts_utc, direction, now)
+                inserted += 1
+
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    total_duplicates = prepared["within_batch_duplicates"] + history_duplicates
+    log.info(
+        "backfill accepted: station=%s raw=%d deduped=%d inserted=%d duplicates=%d "
+        "directions=%d replay_scanned=%d",
+        station_id, prepared["raw_item_count"], prepared["deduped_count"],
+        inserted, total_duplicates, prepared["distinct_directions"],
+        replay_info["history_scanned"],
+    )
+    return {
+        "status": "accepted",
+        "api": "backfill",
+        "station_id": station_id,
+        "operator": data.operator,
+        "note": data.note,
+        "batch_items": prepared["raw_item_count"],
+        "deduped_count": prepared["deduped_count"],
+        "distinct_directions": prepared["distinct_directions"],
+        "inserted": inserted,
+        "duplicates": total_duplicates,
+        "within_batch_duplicates": prepared["within_batch_duplicates"],
+        "history_duplicates": history_duplicates,
+        "rejected": 0,
+        "batch_first_ts": first_ts,
+        "batch_last_ts": last_ts,
+        "replay_check": replay_info,
+        "message": "补档批次已通过重放识别并受理：新读数与月分布已在同一事务内更新；"
+                   "同秒同值重报已去重",
     }
 
 

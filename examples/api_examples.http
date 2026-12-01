@@ -116,3 +116,185 @@ Content-Type: application/json
     {"station_id": "{{station}}", "hour": "2026-11-15T09:00:00Z", "offset_deg": -5}
   ]
 }
+
+# ===========================================================================
+# 数据员补档 API（POST /api/backfill-batches；别名 /api/backfills、/api/backfill）
+# 规则：每批限一个测点；批内同秒同值去重、同秒异值整批 409；
+#       去重后 8~200 条且至少 3 种原始风向；
+#       与本批首秒前 24h 内历史相邻片段的“风向顺序+相邻秒差”完全相同时 409
+#       backfill_replay_detected，并在 error.details 给出 history_first/last_ts。
+# 下面时间戳均为 2026-12-01 的固定 UTC 秒（OLD=1796115600=09:00Z，
+# NEW=1796126280=11:58Z，GOOD=1796130000=13:00Z），可直接逐段发送。
+# ===========================================================================
+
+@bfStation = BF-HTTP
+
+### 补档演示：先普通报送受理“旧缓存片段”12 条（09:00Z 起，秒差 10/12/8/15/...，末秒 1796115727）
+POST {{base}}/api/reports
+Content-Type: application/json
+
+{
+  "readings": [
+    {"station_id": "{{bfStation}}", "ts_utc": 1796115600, "direction": 0},
+    {"station_id": "{{bfStation}}", "ts_utc": 1796115610, "direction": 22},
+    {"station_id": "{{bfStation}}", "ts_utc": 1796115622, "direction": 45},
+    {"station_id": "{{bfStation}}", "ts_utc": 1796115630, "direction": 90},
+    {"station_id": "{{bfStation}}", "ts_utc": 1796115645, "direction": 135},
+    {"station_id": "{{bfStation}}", "ts_utc": 1796115655, "direction": 180},
+    {"station_id": "{{bfStation}}", "ts_utc": 1796115667, "direction": 225},
+    {"station_id": "{{bfStation}}", "ts_utc": 1796115687, "direction": 270},
+    {"station_id": "{{bfStation}}", "ts_utc": 1796115697, "direction": 315},
+    {"station_id": "{{bfStation}}", "ts_utc": 1796115705, "direction": 340},
+    {"station_id": "{{bfStation}}", "ts_utc": 1796115717, "direction": 11},
+    {"station_id": "{{bfStation}}", "ts_utc": 1796115727, "direction": 200}
+  ]
+}
+
+### 补档闸门：去重后仅 7 条 -> 422 backfill_size_out_of_range
+POST {{base}}/api/backfill-batches
+Content-Type: application/json
+
+{
+  "station_id": "{{bfStation}}",
+  "readings": [
+    {"ts_utc": 1796132000, "direction": 0},
+    {"ts_utc": 1796132010, "direction": 90},
+    {"ts_utc": 1796132020, "direction": 180},
+    {"ts_utc": 1796132030, "direction": 0},
+    {"ts_utc": 1796132040, "direction": 90},
+    {"ts_utc": 1796132050, "direction": 180},
+    {"ts_utc": 1796132060, "direction": 0}
+  ]
+}
+
+### 补档闸门：10 条但只有 2 种风向 -> 422 backfill_too_few_directions
+POST {{base}}/api/backfill-batches
+Content-Type: application/json
+
+{
+  "station_id": "{{bfStation}}",
+  "readings": [
+    {"ts_utc": 1796133000, "direction": 0},
+    {"ts_utc": 1796133010, "direction": 11},
+    {"ts_utc": 1796133020, "direction": 0},
+    {"ts_utc": 1796133030, "direction": 11},
+    {"ts_utc": 1796133040, "direction": 0},
+    {"ts_utc": 1796133050, "direction": 11},
+    {"ts_utc": 1796133060, "direction": 0},
+    {"ts_utc": 1796133070, "direction": 11},
+    {"ts_utc": 1796133080, "direction": 0},
+    {"ts_utc": 1796133090, "direction": 11}
+  ]
+}
+
+### 核心场景：断电重启把同一序列换到 11:58Z 新时刻补档 -> 期望 409
+### backfill_replay_detected，details.history_first_ts=1796115600、history_last_ts=1796115727
+POST {{base}}/api/backfill-batches
+Content-Type: application/json
+
+{
+  "station_id": "{{bfStation}}",
+  "operator": "clerk-demo",
+  "note": "风向标断电重启后缓存旧读数换时刻重报（应被识别退回）",
+  "readings": [
+    {"ts_utc": 1796126280, "direction": 0},
+    {"ts_utc": 1796126290, "direction": 22},
+    {"ts_utc": 1796126302, "direction": 45},
+    {"ts_utc": 1796126310, "direction": 90},
+    {"ts_utc": 1796126325, "direction": 135},
+    {"ts_utc": 1796126335, "direction": 180},
+    {"ts_utc": 1796126347, "direction": 225},
+    {"ts_utc": 1796126367, "direction": 270},
+    {"ts_utc": 1796126377, "direction": 315},
+    {"ts_utc": 1796126385, "direction": 340},
+    {"ts_utc": 1796126397, "direction": 11},
+    {"ts_utc": 1796126407, "direction": 200}
+  ]
+}
+
+### 对照：风向序列相同但第一个相邻秒差 10->11（首条挪到 +5）-> 200 受理
+POST {{base}}/api/backfill-batches
+Content-Type: application/json
+
+{
+  "station_id": "{{bfStation}}",
+  "readings": [
+    {"ts_utc": 1796126285, "direction": 0},
+    {"ts_utc": 1796126296, "direction": 22},
+    {"ts_utc": 1796126308, "direction": 45},
+    {"ts_utc": 1796126316, "direction": 90},
+    {"ts_utc": 1796126331, "direction": 135},
+    {"ts_utc": 1796126341, "direction": 180},
+    {"ts_utc": 1796126353, "direction": 225},
+    {"ts_utc": 1796126373, "direction": 270},
+    {"ts_utc": 1796126383, "direction": 315},
+    {"ts_utc": 1796126391, "direction": 340},
+    {"ts_utc": 1796126403, "direction": 11},
+    {"ts_utc": 1796126413, "direction": 200}
+  ]
+}
+
+### 合法补档：另一组风向/秒差模式 10 条（13:00Z 起，末秒 1796130081）-> 200，读数与月分布一同更新
+POST {{base}}/api/backfill-batches
+Content-Type: application/json
+
+{
+  "station_id": "{{bfStation}}",
+  "operator": "clerk-demo",
+  "note": "真实补档：停电缺口期间的新读数",
+  "readings": [
+    {"ts_utc": 1796130000, "direction": 30},
+    {"ts_utc": 1796130005, "direction": 60},
+    {"ts_utc": 1796130012, "direction": 120},
+    {"ts_utc": 1796130023, "direction": 150},
+    {"ts_utc": 1796130029, "direction": 210},
+    {"ts_utc": 1796130038, "direction": 240},
+    {"ts_utc": 1796130051, "direction": 300},
+    {"ts_utc": 1796130059, "direction": 330},
+    {"ts_utc": 1796130069, "direction": 45},
+    {"ts_utc": 1796130081, "direction": 180}
+  ]
+}
+
+### 补档同秒同值重发 -> 200 去重（首次 inserted=10；重发 inserted=0, duplicates=10）
+POST {{base}}/api/backfill-batches
+Content-Type: application/json
+
+{
+  "station_id": "{{bfStation}}",
+  "readings": [
+    {"ts_utc": 1796130000, "direction": 30},
+    {"ts_utc": 1796130005, "direction": 60},
+    {"ts_utc": 1796130012, "direction": 120},
+    {"ts_utc": 1796130023, "direction": 150},
+    {"ts_utc": 1796130029, "direction": 210},
+    {"ts_utc": 1796130038, "direction": 240},
+    {"ts_utc": 1796130051, "direction": 300},
+    {"ts_utc": 1796130059, "direction": 330},
+    {"ts_utc": 1796130069, "direction": 45},
+    {"ts_utc": 1796130081, "direction": 180}
+  ]
+}
+
+### 补档别名路径 /api/backfills + items 键（8 条）
+POST {{base}}/api/backfills
+Content-Type: application/json
+
+{
+  "station_id": "{{bfStation}}",
+  "items": [
+    {"ts_utc": 1796140000, "direction": 0},
+    {"ts_utc": 1796140010, "direction": 45},
+    {"ts_utc": 1796140020, "direction": 135},
+    {"ts_utc": 1796140030, "direction": 0},
+    {"ts_utc": 1796140040, "direction": 45},
+    {"ts_utc": 1796140050, "direction": 135},
+    {"ts_utc": 1796140060, "direction": 0},
+    {"ts_utc": 1796140070, "direction": 45}
+  ]
+}
+
+### 补档后核对 2026-12 月分布与原始读数
+GET {{base}}/api/distributions/monthly?station_id={{bfStation}}&month=2026-12
+
+GET {{base}}/api/readings?station_id={{bfStation}}&limit=100

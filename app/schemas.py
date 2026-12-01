@@ -57,6 +57,51 @@ class CorrectionItemIn(BaseModel):
     offset_deg: StrictInt = Field(description="整数偏角（度），未列出的测点/小时按 0")
 
 
+class BackfillReadingIn(BaseModel):
+    """补档批次内单条读数。
+
+    与报送读数同一套严格规则：``ts_utc`` 为 UTC 秒整数，``direction`` 为 0~359
+    原始风向整数。条目上的 ``station_id`` 可省略（以批次顶层 ``station_id`` 为准）；
+    若携带则必须与批次测点一致——补档每批限一个测点。
+    """
+
+    station_id: Optional[StrictStr] = Field(default=None, min_length=1, max_length=64)
+    ts_utc: StrictInt = Field(ge=0, le=4_102_444_800, description="Unix UTC 秒")
+    direction: StrictInt = Field(ge=0, le=359, description="原始风向，正北 0，顺时针 0~359")
+
+
+class BackfillBatchIn(BaseModel):
+    """数据员补档批次（每批限一个测点）。
+
+    兼容多种列表键与测点写法：
+    1) ``{"station_id": "BF-01", "readings": [{"ts_utc":..,"direction":..}, ...]}``（推荐）；
+    2) 顶层不给 station_id，每条读数都带相同 ``station_id``（与 /api/reports 同形）；
+    3) 列表键也接受 ``items`` / ``records``（与更正批次/常见命名兼容）。
+
+    业务约束在服务层“批内同秒去重之后”校验：去重后 8~200 条、至少 3 种原始风向；
+    同秒同值去重、同秒异值整批 409；与前 24 小时历史片段序列完全同形时整批 409。
+    """
+
+    station_id: Optional[StrictStr] = Field(default=None, min_length=1, max_length=64)
+    operator: StrictStr = Field(default="", max_length=64, description="数据员标识（可选，审计用）")
+    note: StrictStr = Field(default="", max_length=500)
+    readings: Optional[List[BackfillReadingIn]] = Field(default=None, min_length=1, max_length=2000)
+    # 兼容别名：items / records 与 readings 同构；readings 优先。
+    items: Optional[List[BackfillReadingIn]] = Field(default=None, min_length=1, max_length=2000)
+    records: Optional[List[BackfillReadingIn]] = Field(default=None, min_length=1, max_length=2000)
+
+    @model_validator(mode="after")
+    def _resolve_readings_key(self) -> "BackfillBatchIn":
+        if self.readings is None:
+            for alt in (self.items, self.records):
+                if alt:
+                    self.readings = alt
+                    break
+        if self.readings is None:
+            raise ValueError("补档批次必须包含 readings 列表（去重后需 8~200 条读数）")
+        return self
+
+
 class CorrectionBatchIn(BaseModel):
     operator: StrictStr = Field(default="", max_length=64, description="校准员标识（可选，审计用）")
     note: StrictStr = Field(default="", max_length=500)

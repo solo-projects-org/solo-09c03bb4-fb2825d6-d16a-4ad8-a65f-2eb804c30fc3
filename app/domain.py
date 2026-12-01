@@ -11,11 +11,19 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Union
+from typing import Any, Sequence, Union
 
 BIN_COUNT = 16
 BIN_WIDTH_DEG = 360.0 / BIN_COUNT          # 22.5
 HALF_BIN_DEG = BIN_WIDTH_DEG / 2.0         # 11.25
+
+# 补档（backfill）业务规则常量。
+# 断电重启后风向标可能把缓存旧读数换成新时刻再报一遍；补档批次用于数据员补录，
+# 同时用“风向顺序 + 相邻秒差”序列比对识别这种换时刻重放。
+BACKFILL_MIN_READINGS = 8                  # 去重后最少读数条数
+BACKFILL_MAX_READINGS = 200                # 去重后最多读数条数
+BACKFILL_MIN_DISTINCT_DIRECTIONS = 3       # 去重后至少 3 种原始风向
+REPLAY_WINDOW_SECONDS = 24 * 60 * 60       # 重放比对窗口：本批首秒前 24 小时
 
 # 以 0.25° 为整数单位：一圈 = 1440；半箱宽 = 45；箱宽 = 90。
 _QUARTERS_PER_CIRCLE = 1440
@@ -130,3 +138,63 @@ def bin_descriptor(index: int) -> dict:
 
 def all_bin_descriptors() -> list[dict]:
     return [bin_descriptor(i) for i in range(BIN_COUNT)]
+
+
+# --------------------------------------------------------------------------- #
+# 补档重放识别：风向顺序 + 相邻秒差的整段序列比对
+# --------------------------------------------------------------------------- #
+
+# 序列元素统一为 (utc_seconds, raw_direction)，且时间按 UTC 秒升序、同秒已去重。
+ReadingSequence = Sequence[tuple[int, int]]
+
+
+def sequence_gaps(seq: ReadingSequence) -> list[int]:
+    """升序读数序列的相邻秒差：gap[i] = ts[i+1] - ts[i]（恒为正整数）。"""
+    return [int(seq[i + 1][0]) - int(seq[i][0]) for i in range(len(seq) - 1)]
+
+
+def find_replay_segment(
+    batch: ReadingSequence,
+    history: ReadingSequence,
+) -> dict[str, Any] | None:
+    """在历史升序读数中寻找与本批“原始风向顺序 + 相邻秒差”完全相同的连续片段。
+
+    判定（需求原文）：历史中一段**相邻读数**的原始风向顺序和相邻秒差都与本批相同。
+    - ``batch``：本批去重后按 UTC 秒排序的读数（长度 N，8~200）；
+    - ``history``：该测点在本批首秒前 24 小时窗口内的已受理记录，按 UTC 秒排序；
+    - 只接受 history 中连续的 N 行（即库内相邻的已受理读数，中间不能夹其他读数）；
+    - 逐位比较风向；对每对相邻位比较秒差，二者全部相等才算命中。
+
+    命中返回历史片段信息（首末秒、条数、在窗口序列中的起始下标）；否则返回 None。
+    多个片段命中时返回时间最早的一段（start 最小）。
+    """
+    n = len(batch)
+    if n < 2 or len(history) < n:
+        return None
+
+    b_ts = [int(row[0]) for row in batch]
+    b_dir = [int(row[1]) for row in batch]
+    b_gaps = sequence_gaps(batch)
+
+    h_ts = [int(row[0]) for row in history]
+    h_dir = [int(row[1]) for row in history]
+
+    for start in range(len(history) - n + 1):
+        matched = True
+        for k in range(n):
+            if h_dir[start + k] != b_dir[k]:
+                matched = False
+                break
+            if k < n - 1:
+                gap = h_ts[start + k + 1] - h_ts[start + k]
+                if gap != b_gaps[k]:
+                    matched = False
+                    break
+        if matched:
+            return {
+                "first_ts": h_ts[start],
+                "last_ts": h_ts[start + n - 1],
+                "reading_count": n,
+                "window_start_index": start,
+            }
+    return None

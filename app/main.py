@@ -19,6 +19,7 @@ from . import db, domain, services
 from .errors import AppError
 from .schemas import (
     AbortBatchIn,
+    BackfillBatchIn,
     CorrectionBatchIn,
     ReadingIn,
     ReportBatchIn,
@@ -43,10 +44,13 @@ app = FastAPI(
     title="港区环保组 · 风向分布报送与供数 API",
     version="1.0.0",
     description=(
-        "测点风向原始数据报送、16 方位月分布供数，以及校准员按测点/UTC 小时"
-        "成批更正整数偏角的两阶段事务流程。\n\n"
+        "测点风向原始数据报送、16 方位月分布供数、数据员补档（断电重启旧读数换时刻"
+        "重放识别），以及校准员按测点/UTC 小时成批更正整数偏角的两阶段事务流程。\n\n"
         "- 正北 0°，顺时针 0~359° 整数；16 箱每箱 22.5°，正北居中，边界归顺时针侧。\n"
         "- 同点同秒同值重报只计一次；同点同秒异值整批退回。\n"
+        "- 补档批次每批限一个测点，去重后 8~200 条且至少 3 种原始风向；"
+        "若与该测点本批首秒前 24 小时内一段历史相邻读数的风向顺序和相邻秒差完全相同，"
+        "整批 409 退回并指出历史片段首末秒。\n"
         "- 更正批次 preparing 期间查询沿用旧偏角；apply 整批生效并重建月聚合，"
         "准备期间受理的读数按新偏角计入；失败回滚保留旧偏角与读数。"
     ),
@@ -90,6 +94,7 @@ def root() -> dict[str, Any]:
             "stations": ["GET /api/stations", "POST /api/stations"],
             "report_single": "POST /api/readings",
             "report_batch": "POST /api/reports",
+            "backfill": "POST /api/backfill-batches（别名 /api/backfills、/api/backfill）",
             "readings_raw": "GET /api/readings",
             "monthly_distribution": "GET /api/distributions/monthly?station_id=...&month=YYYY-MM",
             "monthly_distribution_station": "GET /api/stations/{station_id}/distributions/monthly?month=YYYY-MM",
@@ -169,6 +174,32 @@ def get_readings(
     limit: int = Query(default=200, ge=1, le=2000),
 ) -> dict[str, Any]:
     return services.list_readings(station_id, from_ts, to_ts, limit)
+
+
+# --------------------------------------------------------------------------- #
+# 数据员补档（断电重启旧缓存换时刻重放识别）
+# --------------------------------------------------------------------------- #
+
+@app.post(
+    "/api/backfill-batches",
+    tags=["补档"],
+    summary="数据员补档：单测点 8~200 条、≥3 种原始风向；历史同形片段整批退回",
+    responses={
+        200: {"description": "补档批次受理（新读数与月分布同一事务更新；同值去重）"},
+        409: {"description": "同秒异值 reading_conflict，或命中 24h 内历史重放片段 backfill_replay_detected"},
+        422: {"description": "批次形状/数量/风向种类/测点一致性校验失败"},
+    },
+)
+def post_backfill_batch(payload: BackfillBatchIn) -> dict[str, Any]:
+    return services.submit_backfill(payload)
+
+
+@app.post("/api/backfills", tags=["补档"], summary="补档接口别名（/api/backfill-batches）",
+          include_in_schema=False)
+@app.post("/api/backfill", tags=["补档"], summary="补档接口别名（/api/backfill-batches）",
+          include_in_schema=False)
+def post_backfill_batch_alias(payload: BackfillBatchIn) -> dict[str, Any]:
+    return services.submit_backfill(payload)
 
 
 # --------------------------------------------------------------------------- #
